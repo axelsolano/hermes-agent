@@ -556,6 +556,82 @@ class TestSwitchModelDirectAliasOverride:
         assert result.api_key == "no-key-required"
         assert result.base_url == "http://localhost:11434/v1"
 
+    def test_switch_model_bare_custom_auto_detects_endpoint_model(self, monkeypatch):
+        import hermes_cli.model_switch as ms
+
+        monkeypatch.setattr(
+            ms,
+            "switch_to_custom_provider",
+            lambda: ms.CustomAutoResult(
+                success=True,
+                model="gemma-4-31B-it-UD-Q8_K_XL.gguf",
+                base_url="http://127.0.0.1:8080/v1",
+                api_key="",
+            ),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            lambda requested: {
+                "api_key": "",
+                "base_url": "http://127.0.0.1:8080/v1",
+                "api_mode": "chat_completions",
+                "provider": "custom",
+            },
+        )
+        monkeypatch.setattr(
+            "hermes_cli.models.validate_requested_model",
+            lambda *a, **kw: {"accepted": True, "persist": True, "recognized": True, "message": None},
+        )
+        monkeypatch.setattr(
+            "hermes_cli.models.opencode_model_api_mode",
+            lambda *a, **kw: "openai_compat",
+        )
+
+        result = ms.switch_model("custom", "openai-codex", "gpt-5.3-codex")
+
+        assert result.success
+        assert result.target_provider == "custom"
+        assert result.new_model == "gemma-4-31B-it-UD-Q8_K_XL.gguf"
+        assert result.base_url == "http://127.0.0.1:8080/v1"
+
+    def test_switch_model_explicit_custom_provider_skips_registry_lookup(self, monkeypatch):
+        import hermes_cli.model_switch as ms
+
+        monkeypatch.setattr(
+            ms,
+            "resolve_provider_full",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("resolve_provider_full should not be used for custom")),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            lambda requested: {
+                "api_key": "",
+                "base_url": "http://127.0.0.1:8080/v1",
+                "api_mode": "chat_completions",
+                "provider": "custom",
+            },
+        )
+        monkeypatch.setattr(
+            "hermes_cli.models.validate_requested_model",
+            lambda *a, **kw: {"accepted": True, "persist": True, "recognized": True, "message": None},
+        )
+        monkeypatch.setattr(
+            "hermes_cli.models.opencode_model_api_mode",
+            lambda *a, **kw: "openai_compat",
+        )
+
+        result = ms.switch_model(
+            "gemma-4-31B-it-UD-Q8_K_XL.gguf",
+            "openai-codex",
+            "gpt-5.3-codex",
+            explicit_provider="custom",
+        )
+
+        assert result.success
+        assert result.target_provider == "custom"
+        assert result.new_model == "gemma-4-31B-it-UD-Q8_K_XL.gguf"
+        assert result.base_url == "http://127.0.0.1:8080/v1"
+
 
 # ---------------------------------------------------------------------------
 # CLI state update: requested_provider persistence

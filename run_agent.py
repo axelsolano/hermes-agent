@@ -3868,6 +3868,8 @@ class AIAgent:
         has_tool_calls = False
         first_delta_fired = False
         self._reasoning_deltas_fired = False
+        streamed_output_items: Dict[int, Any] = {}
+        streamed_text_parts: List[str] = []
         for attempt in range(max_stream_retries + 1):
             try:
                 with active_client.responses.stream(**api_kwargs) as stream:
@@ -3875,10 +3877,19 @@ class AIAgent:
                         if self._interrupt_requested:
                             break
                         event_type = getattr(event, "type", "")
+                        if event_type == "response.output_item.done":
+                            output_index = getattr(event, "output_index", None)
+                            item = getattr(event, "item", None)
+                            if isinstance(output_index, int) and item is not None:
+                                streamed_output_items[output_index] = item
+                            item_type = getattr(item, "type", None)
+                            if item_type in {"function_call", "custom_tool_call"}:
+                                has_tool_calls = True
                         # Fire callbacks on text content deltas (suppress during tool calls)
                         if "output_text.delta" in event_type or event_type == "response.output_text.delta":
                             delta_text = getattr(event, "delta", "")
                             if delta_text and not has_tool_calls:
+                                streamed_text_parts.append(delta_text)
                                 if not first_delta_fired:
                                     first_delta_fired = True
                                     if on_first_delta:
@@ -3895,7 +3906,12 @@ class AIAgent:
                             reasoning_text = getattr(event, "delta", "")
                             if reasoning_text:
                                 self._fire_reasoning_delta(reasoning_text)
-                    return stream.get_final_response()
+                    final_response = stream.get_final_response()
+                    return self._hydrate_codex_stream_response(
+                        final_response,
+                        streamed_output_items=streamed_output_items,
+                        streamed_text_parts=streamed_text_parts,
+                    )
             except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
                 if attempt < max_stream_retries:
                     logger.debug(
@@ -3946,11 +3962,28 @@ class AIAgent:
             return stream_or_response
 
         terminal_response = None
+        streamed_output_items: Dict[int, Any] = {}
+        streamed_text_parts: List[str] = []
         try:
             for event in stream_or_response:
                 event_type = getattr(event, "type", None)
                 if not event_type and isinstance(event, dict):
                     event_type = event.get("type")
+                if event_type == "response.output_item.done":
+                    output_index = getattr(event, "output_index", None)
+                    if output_index is None and isinstance(event, dict):
+                        output_index = event.get("output_index")
+                    item = getattr(event, "item", None)
+                    if item is None and isinstance(event, dict):
+                        item = event.get("item")
+                    if isinstance(output_index, int) and item is not None:
+                        streamed_output_items[output_index] = item
+                elif event_type == "response.output_text.delta":
+                    delta = getattr(event, "delta", None)
+                    if delta is None and isinstance(event, dict):
+                        delta = event.get("delta")
+                    if isinstance(delta, str) and delta:
+                        streamed_text_parts.append(delta)
                 if event_type not in {"response.completed", "response.incomplete", "response.failed"}:
                     continue
 
@@ -3958,7 +3991,11 @@ class AIAgent:
                 if terminal_response is None and isinstance(event, dict):
                     terminal_response = event.get("response")
                 if terminal_response is not None:
-                    return terminal_response
+                    return self._hydrate_codex_stream_response(
+                        terminal_response,
+                        streamed_output_items=streamed_output_items,
+                        streamed_text_parts=streamed_text_parts,
+                    )
         finally:
             close_fn = getattr(stream_or_response, "close", None)
             if callable(close_fn):
@@ -3968,8 +4005,63 @@ class AIAgent:
                     pass
 
         if terminal_response is not None:
-            return terminal_response
+            return self._hydrate_codex_stream_response(
+                terminal_response,
+                streamed_output_items=streamed_output_items,
+                streamed_text_parts=streamed_text_parts,
+            )
         raise RuntimeError("Responses create(stream=True) fallback did not emit a terminal response.")
+
+    def _hydrate_codex_stream_response(
+        self,
+        response: Any,
+        *,
+        streamed_output_items: Dict[int, Any],
+        streamed_text_parts: List[str],
+    ) -> Any:
+        """Rebuild a usable Responses object from stream events when final output is empty."""
+        existing_output = getattr(response, "output", None) if response is not None else None
+        if isinstance(existing_output, list) and existing_output:
+            return response
+
+        hydrated_output = [item for _, item in sorted(streamed_output_items.items()) if item is not None]
+        hydrated_text = "".join(part for part in streamed_text_parts if isinstance(part, str)).strip()
+
+        if not hydrated_output and hydrated_text:
+            hydrated_output = [
+                SimpleNamespace(
+                    type="message",
+                    status="completed",
+                    role="assistant",
+                    content=[SimpleNamespace(type="output_text", text=hydrated_text)],
+                )
+            ]
+
+        if not hydrated_output:
+            return response
+
+        if response is None:
+            return SimpleNamespace(
+                status="completed",
+                output=hydrated_output,
+                output_text=hydrated_text or None,
+                error=None,
+                model=self.model,
+                usage=None,
+                incomplete_details=None,
+            )
+
+        return SimpleNamespace(
+            id=getattr(response, "id", None),
+            created_at=getattr(response, "created_at", None),
+            status=getattr(response, "status", None),
+            output=hydrated_output,
+            output_text=hydrated_text or getattr(response, "output_text", None),
+            error=getattr(response, "error", None),
+            model=getattr(response, "model", None),
+            usage=getattr(response, "usage", None),
+            incomplete_details=getattr(response, "incomplete_details", None),
+        )
 
     def _try_refresh_codex_client_credentials(self, *, force: bool = True) -> bool:
         if self.api_mode != "codex_responses" or self.provider != "openai-codex":
@@ -5302,7 +5394,10 @@ class AIAgent:
             elif not is_github_responses:
                 kwargs["include"] = []
 
-            if self.max_tokens is not None:
+            # ChatGPT-backed Codex currently rejects max_output_tokens on the
+            # /backend-api/codex Responses route, while other codex_responses
+            # backends (for example Copilot) still support it.
+            if self.max_tokens is not None and self.provider != "openai-codex":
                 kwargs["max_output_tokens"] = self.max_tokens
 
             return kwargs

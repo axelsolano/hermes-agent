@@ -293,6 +293,31 @@ def _get_named_custom_provider(requested_provider: str) -> Optional[Dict[str, An
     return None
 
 
+def _get_default_custom_provider() -> Optional[Dict[str, Any]]:
+    config = load_config()
+    custom_providers = config.get("custom_providers")
+    if not isinstance(custom_providers, list):
+        return None
+
+    for entry in custom_providers:
+        if not isinstance(entry, dict):
+            continue
+        base_url = str(entry.get("base_url") or "").strip()
+        if not base_url:
+            continue
+        result = {
+            "name": str(entry.get("name") or "").strip(),
+            "base_url": base_url,
+            "api_key": str(entry.get("api_key", "") or "").strip(),
+        }
+        api_mode = _parse_api_mode(entry.get("api_mode"))
+        if api_mode:
+            result["api_mode"] = api_mode
+        return result
+
+    return None
+
+
 def _resolve_named_custom_runtime(
     *,
     requested_provider: str,
@@ -351,6 +376,7 @@ def _resolve_openrouter_runtime(
             break
     requested_norm = (requested_provider or "").strip().lower()
     cfg_provider = cfg_provider.strip().lower()
+    default_custom_provider = _get_default_custom_provider() if requested_norm == "custom" else None
 
     env_openrouter_base_url = os.getenv("OPENROUTER_BASE_URL", "").strip()
 
@@ -365,9 +391,18 @@ def _resolve_openrouter_runtime(
         elif requested_norm == "custom" and cfg_provider == "custom":
             use_config_base_url = True
 
+    default_custom_base_url = ""
+    default_custom_api_key = ""
+    default_custom_api_mode = None
+    if default_custom_provider:
+        default_custom_base_url = str(default_custom_provider.get("base_url") or "").strip()
+        default_custom_api_key = str(default_custom_provider.get("api_key") or "").strip()
+        default_custom_api_mode = _parse_api_mode(default_custom_provider.get("api_mode"))
+
     base_url = (
         (explicit_base_url or "").strip()
         or (cfg_base_url.strip() if use_config_base_url else "")
+        or (default_custom_base_url if requested_norm == "custom" else "")
         or env_openrouter_base_url
         or OPENROUTER_BASE_URL
     ).rstrip("/")
@@ -392,6 +427,7 @@ def _resolve_openrouter_runtime(
         api_key_candidates = [
             explicit_api_key,
             (cfg_api_key if use_config_base_url else ""),
+            (default_custom_api_key if requested_norm == "custom" else ""),
             (os.getenv("OLLAMA_API_KEY") if _is_ollama_url else ""),
             os.getenv("OPENAI_API_KEY"),
             os.getenv("OPENROUTER_API_KEY"),
@@ -423,6 +459,7 @@ def _resolve_openrouter_runtime(
     return {
         "provider": effective_provider,
         "api_mode": _parse_api_mode(model_cfg.get("api_mode"))
+        or default_custom_api_mode
         or _detect_api_mode_for_url(base_url)
         or "chat_completions",
         "base_url": base_url,

@@ -148,9 +148,10 @@ def _codex_ack_message_response(text: str):
 
 
 class _FakeResponsesStream:
-    def __init__(self, *, final_response=None, final_error=None):
+    def __init__(self, *, final_response=None, final_error=None, events=None):
         self._final_response = final_response
         self._final_error = final_error
+        self._events = list(events or [])
 
     def __enter__(self):
         return self
@@ -159,7 +160,7 @@ class _FakeResponsesStream:
         return False
 
     def __iter__(self):
-        return iter(())
+        return iter(self._events)
 
     def get_final_response(self):
         if self._final_error is not None:
@@ -187,6 +188,18 @@ def _codex_request_kwargs():
         "tools": None,
         "store": False,
     }
+
+
+def _empty_codex_response():
+    return SimpleNamespace(
+        output=[],
+        usage=SimpleNamespace(input_tokens=5, output_tokens=3, total_tokens=8),
+        status="completed",
+        model="gpt-5-codex",
+        output_text=None,
+        error=None,
+        incomplete_details=None,
+    )
 
 
 def test_api_mode_uses_explicit_provider_when_codex(monkeypatch):
@@ -338,6 +351,67 @@ def test_run_codex_stream_falls_back_to_create_after_stream_completion_error(mon
     assert response.output[0].content[0].text == "create fallback ok"
 
 
+def test_run_codex_stream_hydrates_message_output_from_stream_events(monkeypatch):
+    agent = _build_agent(monkeypatch)
+
+    stream = _FakeResponsesStream(
+        events=[
+            SimpleNamespace(
+                type="response.output_text.delta",
+                delta="OK",
+            ),
+            SimpleNamespace(
+                type="response.output_item.done",
+                output_index=0,
+                item=SimpleNamespace(
+                    type="message",
+                    status="completed",
+                    role="assistant",
+                    content=[SimpleNamespace(type="output_text", text="OK")],
+                ),
+            ),
+            SimpleNamespace(type="response.completed"),
+        ],
+        final_response=_empty_codex_response(),
+    )
+
+    agent.client = SimpleNamespace(responses=SimpleNamespace(stream=lambda **kwargs: stream))
+
+    response = agent._run_codex_stream(_codex_request_kwargs())
+
+    assert response.output[0].content[0].text == "OK"
+
+
+def test_run_codex_stream_hydrates_tool_calls_from_stream_events(monkeypatch):
+    agent = _build_agent(monkeypatch)
+
+    stream = _FakeResponsesStream(
+        events=[
+            SimpleNamespace(
+                type="response.output_item.done",
+                output_index=0,
+                item=SimpleNamespace(
+                    type="function_call",
+                    id="fc_1",
+                    call_id="call_1",
+                    name="terminal",
+                    arguments="{}",
+                    status="completed",
+                ),
+            ),
+            SimpleNamespace(type="response.completed"),
+        ],
+        final_response=_empty_codex_response(),
+    )
+
+    agent.client = SimpleNamespace(responses=SimpleNamespace(stream=lambda **kwargs: stream))
+
+    response = agent._run_codex_stream(_codex_request_kwargs())
+
+    assert response.output[0].type == "function_call"
+    assert response.output[0].call_id == "call_1"
+
+
 def test_run_codex_stream_fallback_parses_create_stream_events(monkeypatch):
     agent = _build_agent(monkeypatch)
     calls = {"stream": 0, "create": 0}
@@ -372,6 +446,20 @@ def test_run_codex_stream_fallback_parses_create_stream_events(monkeypatch):
     assert calls["create"] == 1
     assert create_stream.closed is True
     assert response.output[0].content[0].text == "streamed create ok"
+
+
+def test_build_api_kwargs_omits_max_output_tokens_for_openai_codex(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    agent.max_tokens = 64
+
+    kwargs = agent._build_api_kwargs(
+        [
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": "Ping"},
+        ]
+    )
+
+    assert "max_output_tokens" not in kwargs
 
 
 def test_run_conversation_codex_plain_text(monkeypatch):

@@ -436,44 +436,90 @@ def switch_model(
     resolved_alias = ""
     new_model = raw_input.strip()
     target_provider = current_provider
+    normalized_explicit_provider = normalize_provider(explicit_provider) if explicit_provider else ""
+
+    # Bare "custom" should switch to the anonymous custom endpoint and
+    # auto-detect its loaded model instead of treating "custom" as a model name
+    # on the current provider.
+    if not explicit_provider and new_model.lower() == "custom":
+        custom_result = switch_to_custom_provider()
+        if not custom_result.success:
+            return ModelSwitchResult(
+                success=False,
+                is_global=is_global,
+                error_message=custom_result.error_message,
+            )
+        target_provider = "custom"
+        new_model = custom_result.model
+        explicit_provider = "custom"
+        normalized_explicit_provider = "custom"
 
     # =================================================================
     # PATH A: Explicit --provider given
     # =================================================================
     if explicit_provider:
+        if normalized_explicit_provider == "custom" or normalized_explicit_provider.startswith("custom:"):
+            target_provider = "custom"
+            if not new_model:
+                custom_result = switch_to_custom_provider()
+                if not custom_result.success:
+                    return ModelSwitchResult(
+                        success=False,
+                        target_provider=target_provider,
+                        provider_label=get_label(target_provider),
+                        is_global=is_global,
+                        error_message=custom_result.error_message,
+                    )
+                new_model = custom_result.model
+
+            alias_result = resolve_alias(new_model, target_provider)
+            if alias_result is not None:
+                _, new_model, resolved_alias = alias_result
+        else:
         # Resolve the provider
-        pdef = resolve_provider_full(explicit_provider, user_providers)
-        if pdef is None:
-            _switch_err = (
-                f"Unknown provider '{explicit_provider}'. "
-                f"Check 'hermes model' for available providers, or define it "
-                f"in config.yaml under 'providers:'."
-            )
-            # Check for common config issues that cause provider resolution failures
-            try:
-                from hermes_cli.config import validate_config_structure
-                _cfg_issues = validate_config_structure()
-                if _cfg_issues:
-                    _switch_err += "\n\nRun 'hermes doctor' — config issues detected:"
-                    for _ci in _cfg_issues[:3]:
-                        _switch_err += f"\n  • {_ci.message}"
-            except Exception:
-                pass
-            return ModelSwitchResult(
-                success=False,
-                is_global=is_global,
-                error_message=_switch_err,
-            )
+            pdef = resolve_provider_full(explicit_provider, user_providers)
+            if pdef is None:
+                _switch_err = (
+                    f"Unknown provider '{explicit_provider}'. "
+                    f"Check 'hermes model' for available providers, or define it "
+                    f"in config.yaml under 'providers:'."
+                )
+                # Check for common config issues that cause provider resolution failures
+                try:
+                    from hermes_cli.config import validate_config_structure
+                    _cfg_issues = validate_config_structure()
+                    if _cfg_issues:
+                        _switch_err += "\n\nRun 'hermes doctor' — config issues detected:"
+                        for _ci in _cfg_issues[:3]:
+                            _switch_err += f"\n  • {_ci.message}"
+                except Exception:
+                    pass
+                return ModelSwitchResult(
+                    success=False,
+                    is_global=is_global,
+                    error_message=_switch_err,
+                )
 
-        target_provider = pdef.id
+            target_provider = pdef.id
 
-        # If no model specified, try auto-detect from endpoint
-        if not new_model:
-            if pdef.base_url:
-                from hermes_cli.runtime_provider import _auto_detect_local_model
-                detected = _auto_detect_local_model(pdef.base_url)
-                if detected:
-                    new_model = detected
+            # If no model specified, try auto-detect from endpoint
+            if not new_model:
+                if pdef.base_url:
+                    from hermes_cli.runtime_provider import _auto_detect_local_model
+                    detected = _auto_detect_local_model(pdef.base_url)
+                    if detected:
+                        new_model = detected
+                    else:
+                        return ModelSwitchResult(
+                            success=False,
+                            target_provider=target_provider,
+                            provider_label=pdef.name,
+                            is_global=is_global,
+                            error_message=(
+                                f"No model detected on {pdef.name} ({pdef.base_url}). "
+                                f"Specify the model explicitly: /model <model-name> --provider {explicit_provider}"
+                            ),
+                        )
                 else:
                     return ModelSwitchResult(
                         success=False,
@@ -481,26 +527,15 @@ def switch_model(
                         provider_label=pdef.name,
                         is_global=is_global,
                         error_message=(
-                            f"No model detected on {pdef.name} ({pdef.base_url}). "
-                            f"Specify the model explicitly: /model <model-name> --provider {explicit_provider}"
+                            f"Provider '{pdef.name}' has no base URL configured. "
+                            f"Specify a model: /model <model-name> --provider {explicit_provider}"
                         ),
                     )
-            else:
-                return ModelSwitchResult(
-                    success=False,
-                    target_provider=target_provider,
-                    provider_label=pdef.name,
-                    is_global=is_global,
-                    error_message=(
-                        f"Provider '{pdef.name}' has no base URL configured. "
-                        f"Specify a model: /model <model-name> --provider {explicit_provider}"
-                    ),
-                )
 
-        # Resolve alias on the TARGET provider
-        alias_result = resolve_alias(new_model, target_provider)
-        if alias_result is not None:
-            _, new_model, resolved_alias = alias_result
+            # Resolve alias on the TARGET provider
+            alias_result = resolve_alias(new_model, target_provider)
+            if alias_result is not None:
+                _, new_model, resolved_alias = alias_result
 
     # =================================================================
     # PATH B: No explicit provider — resolve from model input
